@@ -28,6 +28,12 @@ public class LiveStream {
     private Integer capacidadeMaxima;
     private Integer vagasOcupadas;
 
+    private String criadorId;
+    private String criadorNome;
+    private String categoria;
+    @Column(length = 1000)
+    private String capaUrl;
+
     @Version
     private Long versao; // Optimistic Locking para isolar disputas de vagas
 
@@ -61,5 +67,13 @@ public class LiveStream {
     public void setCapacidadeMaxima(Integer capacidadeMaxima) { this.capacidadeMaxima = capacidadeMaxima; }
     public Integer getVagasOcupadas() { return vagasOcupadas; }
     public void setVagasOcupadas(Integer vagasOcupadas) { this.vagasOcupadas = vagasOcupadas; }
+    public String getCriadorId() { return criadorId; }
+    public void setCriadorId(String v) { criadorId = v; }
+    public String getCriadorNome() { return criadorNome; }
+    public void setCriadorNome(String v) { criadorNome = v; }
+    public String getCategoria() { return categoria; }
+    public void setCategoria(String v) { categoria = v; }
+    public String getCapaUrl() { return capaUrl; }
+    public void setCapaUrl(String v) { capaUrl = v; }
     public Long getVersao() { return versao; }
 }

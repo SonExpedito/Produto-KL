@@ -1,103 +1,41 @@
 package com.goti.produto.service;
-
-import java.util.List;
-import java.util.Optional;
-
+import com.goti.produto.config.*;
+import com.goti.produto.dto.MensagensDTO.*;
+import com.goti.produto.model.*;
+import com.goti.produto.repository.*;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-import com.goti.produto.config.RabbitMQConfig;
-import com.goti.produto.dto.MensagensDTO.MensagemRespostaDTO;
-import com.goti.produto.dto.MensagensDTO.MensagemSolicitacaoDTO;
-import com.goti.produto.model.LiveStream;
-import com.goti.produto.repository.LiveStreamRepository;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.util.*;
 
 @Service
 public class LiveStreamService {
-
-    private final LiveStreamRepository liveStreamRepository;
-    private final RabbitTemplate rabbitTemplate;
-
-    public LiveStreamService(LiveStreamRepository liveStreamRepository, RabbitTemplate rabbitTemplate) {
-        this.liveStreamRepository = liveStreamRepository;
-        this.rabbitTemplate = rabbitTemplate;
+    private final LiveStreamRepository lives;
+    private final ReservaProcessadaRepository reservas;
+    private final MensageriaJson mensageria;
+    private final TransactionTemplate transacao;
+    public LiveStreamService(LiveStreamRepository lives, ReservaProcessadaRepository reservas, MensageriaJson mensageria, TransactionTemplate transacao) {
+        this.lives=lives; this.reservas=reservas; this.mensageria=mensageria; this.transacao=transacao;
     }
-
-    // CRUD de catálogo de Lives
-    public LiveStream salvar(LiveStream live) {
-        if (live.getVagasOcupadas() == null) {
-            live.setVagasOcupadas(0);
-        }
-        return liveStreamRepository.save(live);
+    public LiveStream salvar(LiveStream live) { return lives.save(live); }
+    public List<LiveStream> listarTodas() { return lives.findAll(); }
+    public Optional<LiveStream> buscarPorId(String id) { return lives.findById(id); }
+    @RabbitListener(queues=RabbitMQConfig.FILA_SOLICITACAO)
+    public void processarValidacaoEstoqueVagas(Message mensagem) {
+        var pedido=mensageria.ler(mensagem,MensagemSolicitacaoDTO.class);
+        if(pedido.protocolo()==null || pedido.liveId()==null || pedido.quantidade()==null || pedido.quantidade()<1 || pedido.quantidade()>100) throw new IllegalArgumentException("Pedido inválido");
+        var resposta=transacao.execute(status -> reservar(pedido));
+        mensageria.enviar(RabbitMQConfig.ROUTING_KEY_RESPOSTA,resposta);
     }
-
-    public List<LiveStream> listarTodas() {
-        return liveStreamRepository.findAll();
-    }
-
-    public Optional<LiveStream> buscarPorId(String id) {
-        return liveStreamRepository.findById(id);
-    }
-
-    // Consumidor da fila com concorrência gerenciada
-    @RabbitListener(
-            queues = RabbitMQConfig.FILA_SOLICITACAO,
-            containerFactory = "rabbitListenerContainerFactory"
-    )
-    public void processarValidacaoEstoqueVagas(MensagemSolicitacaoDTO solicitacao) {
-        try {
-            executarAbatimentoVagas(solicitacao);
-        } catch (ObjectOptimisticLockingFailureException e) {
-            // Em caso de colisão simultânea de workers abatendo a mesma live
-            enviarResposta(new MensagemRespostaDTO(
-                    solicitacao.protocolo(),
-                    false,
-                    "Conflito de concorrência ao reservar vaga. Tente novamente."
-            ));
-        }
-    }
-
-    @Transactional
-    protected void executarAbatimentoVagas(MensagemSolicitacaoDTO solicitacao) {
-        Optional<LiveStream> liveOpt = liveStreamRepository.findById(solicitacao.liveId());
-
-        if (liveOpt.isEmpty()) {
-            enviarResposta(new MensagemRespostaDTO(
-                    solicitacao.protocolo(),
-                    false,
-                    "Live/Produto não encontrado."
-            ));
-            return;
-        }
-
-        LiveStream live = liveOpt.get();
-
-        if (live.temVagas(solicitacao.quantidade())) {
-            live.ocuparVagas(solicitacao.quantidade());
-            liveStreamRepository.save(live); // Atualiza com Optimistic Locking
-
-            enviarResposta(new MensagemRespostaDTO(
-                    solicitacao.protocolo(),
-                    true,
-                    "Vagas reservadas com sucesso!"
-            ));
-        } else {
-            enviarResposta(new MensagemRespostaDTO(
-                    solicitacao.protocolo(),
-                    false,
-                    "compra recusada, produto sem estoque / sala de transmissão lotada."
-            ));
-        }
-    }
-
-    private void enviarResposta(MensagemRespostaDTO resposta) {
-        rabbitTemplate.convertAndSend(
-                RabbitMQConfig.VENDA_EXCHANGE,
-                RabbitMQConfig.ROUTING_KEY_RESPOSTA,
-                resposta
-        );
+    private MensagemRespostaDTO reservar(MensagemSolicitacaoDTO pedido) {
+        var live=lives.bloquear(pedido.liveId());
+        var anterior=reservas.findById(pedido.protocolo());
+        if(anterior.isPresent()) return new MensagemRespostaDTO(pedido.protocolo(),anterior.get().isAprovado(),anterior.get().getMotivo());
+        boolean aprovado=live.isPresent() && live.get().temVagas(pedido.quantidade());
+        String motivo=aprovado ? "Vagas reservadas com sucesso!" : live.isEmpty() ? "Live não encontrada." : "Não há vagas suficientes.";
+        if(aprovado) live.get().ocuparVagas(pedido.quantidade());
+        reservas.saveAndFlush(new ReservaProcessada(pedido.protocolo(),aprovado,motivo));
+        return new MensagemRespostaDTO(pedido.protocolo(),aprovado,motivo);
     }
 }
